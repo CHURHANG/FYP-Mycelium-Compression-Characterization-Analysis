@@ -1,0 +1,216 @@
+from google.colab import drive
+import os
+drive.mount('/content/drive')
+
+# PASTE PATH HERE
+folder_path = '/content/drive/MyDrive/FYP CSVs'
+
+import pandas as pd
+import numpy as np
+import os
+import matplotlib.pyplot as plt
+import seaborn as sns
+from scipy.stats import linregress
+import matplotlib.lines as mlines
+import matplotlib.patches as mpatches
+
+def process_compression_data(folder_path):
+
+    # --- 1. SETUP & CONSTANTS ---
+    input_file = os.path.join(folder_path, "fyp_all_compression_3x3.xlsx")
+    output_file = os.path.join(folder_path, "fyp_FINAL_RAW_DATA_WITH_ZOOM_V5_3.xlsx")
+
+    # Empirical densities for Specific Modulus calculation
+    DENSITY_MAP = {'0M': 0.326, '1M': 0.331, '2M': 0.337, '4M': 0.354, '5M': 0.357}
+
+    # Exclude damaged or invalid specimens here
+    EXCLUSIONS = {"0M": [], "1M": [], "2M": [], "4M": [], "5M": []}
+
+    if not os.path.exists(input_file):
+        print(f"[ERROR] Input file not found: {input_file}")
+        return
+
+    # --- 2. LOAD & PREPARE DATA ---
+    print("[INFO] Loading datasets...")
+    df_curves = pd.read_excel(input_file, sheet_name='Master_Curves_Raw')
+    if 'Strain (%)' in df_curves.columns:
+        df_curves.set_index('Strain (%)', inplace=True)
+
+    # Define strain windows for calculations and plotting
+    math_grid = np.arange(1.5, 2.55, 0.05)  # Strict window for Modulus calculation
+    zoom_grid = np.arange(0.0, 2.55, 0.05)  # Zoomed view for elastic region
+    plot_grid = np.arange(0, 20.5, 0.5)     # Broad view capped at 20% strain
+
+    stats_summary = []
+    specimen_audit = []
+
+    df_broad_curves = pd.DataFrame(index=plot_grid)
+    df_zoom_curves = pd.DataFrame(index=zoom_grid)
+    df_broad_curves.index.name = "Strain (%)"
+    df_zoom_curves.index.name = "Strain (%)"
+
+    groups = ["0M", "1M", "2M", "4M", "5M"]
+
+    print(f"\n{'Group':<10} | {'N':<5} | {'Mean E (MPa)':<15} | {'Mean R^2':<10}")
+    print("-" * 55)
+
+    # --- 3. CORE PROCESSING LOOP ---
+    for group in groups:
+        cols = [c for c in df_curves.columns if group in c and "Mean" not in c and "Std" not in c]
+        valid_slopes, valid_r2 = [], []
+
+        temp_broad = pd.DataFrame(index=plot_grid)
+        temp_zoom = pd.DataFrame(index=zoom_grid)
+        empirical_density = DENSITY_MAP.get(group, 1.0)
+
+        for col in cols:
+            # Check for exclusions
+            if any(tag in col for tag in EXCLUSIONS.get(group, [])):
+                continue
+
+            raw_data = df_curves[col].dropna()
+
+            # Monotonic Filter: Ensure strain is strictly increasing to prevent interpolation errors
+            is_increasing = raw_data.index.to_series().diff().fillna(1) > 0
+            raw_data = raw_data[is_increasing]
+
+            if raw_data.empty:
+                continue
+
+            # Calculate Modulus (Linear Regression between 1.5% and 2.5%)
+            y_calc = np.interp(math_grid, raw_data.index, raw_data.values)
+            x_calc = math_grid / 100.0  # Convert percentage to decimal strain
+            slope, _, r_value, _, _ = linregress(x_calc, y_calc)
+            r_squared = r_value ** 2
+
+            # Interpolate plotting curves
+            temp_zoom[col] = np.interp(zoom_grid, raw_data.index, raw_data.values)
+            y_plot = np.interp(plot_grid, raw_data.index, raw_data.values, right=np.nan)
+            y_plot[plot_grid > raw_data.index.max()] = np.nan # Nullify data past max strain
+            temp_broad[col] = y_plot
+
+            spec_E = slope / empirical_density
+            valid_slopes.append(slope)
+            valid_r2.append(r_squared)
+
+            # Log specimen data for audit
+            specimen_audit.append({
+                "Group": group, "Specimen ID": col, "Status": "Included",
+                "Youngs Modulus (MPa)": slope, "Specific Modulus": spec_E,
+                "R-Squared (R^2)": r_squared
+            })
+
+        # Calculate Group Statistics
+        if valid_slopes:
+            mean_E = np.mean(valid_slopes)
+            std_E = np.std(valid_slopes, ddof=1)
+            mean_spec_E = mean_E / empirical_density
+            mean_r2 = np.mean(valid_r2)
+
+            valid_count = temp_broad.count(axis=1)
+            mean_series = temp_broad.mean(axis=1)
+            mean_series[valid_count < len(valid_slopes)] = np.nan
+
+            df_broad_curves[f"{group}_Mean"] = mean_series
+            df_zoom_curves[f"{group}_Mean"] = temp_zoom.mean(axis=1)
+
+            # Append individual curves
+            for col in temp_broad.columns: df_broad_curves[col] = temp_broad[col]
+            for col in temp_zoom.columns: df_zoom_curves[col] = temp_zoom[col]
+
+            stats_summary.append({
+                "Group": group, "Young's Modulus (MPa)": round(mean_E, 2),
+                "Std Dev (MPa)": round(std_E, 2), "Specific Modulus": round(mean_spec_E, 2),
+                "Mean R^2": round(mean_r2, 4), "Count (N)": len(valid_slopes)
+            })
+            print(f"{group:<10} | {len(valid_slopes):<5} | {mean_E:<15.2f} | {mean_r2:.4f}")
+
+    # Clean empty rows
+    df_broad_curves.dropna(how='all', inplace=True)
+    df_zoom_curves.dropna(how='all', inplace=True)
+
+    # --- 4. EXPORT TO EXCEL ---
+    print(f"\n[INFO] Saving numerical data to: {output_file}")
+    with pd.ExcelWriter(output_file, engine='openpyxl') as writer:
+        pd.DataFrame(stats_summary).to_excel(writer, sheet_name='1_Final_Results', index=False)
+        pd.DataFrame([["Density Protocol", "Empirical Batch Averages"], ["Modulus Window", "1.5% - 2.5%"]], columns=["Param", "Val"]).to_excel(writer, sheet_name='2_Settings', index=False)
+        df_broad_curves.to_excel(writer, sheet_name='3_Broad_Curves_0-20%', index=True)
+        pd.DataFrame(specimen_audit).to_excel(writer, sheet_name='4_Audit_Log', index=False)
+        df_zoom_curves.to_excel(writer, sheet_name='5_Zoom_Curves_0.0-2.5%', index=True)
+
+    # --- 5. AUTOMATED VISUALIZATIONS ---
+
+    # Global Plot Styling
+    plt.rcParams.update({
+        'font.family': 'sans-serif', 'font.sans-serif': ['Arial', 'Helvetica', 'DejaVu Sans'],
+        'font.size': 12, 'axes.labelsize': 14, 'axes.titlesize': 14, 'figure.dpi': 300
+    })
+
+    color_palette = {'0M': '#c0e6f5', '1M': '#83cceb', '2M': '#44b3e1', '4M': '#0070c0', '5M': '#104861'}
+    group_order = ['0M', '1M', '2M', '4M', '5M']
+
+    def plot_bar_with_swarm(df, y_col, title, ylabel, filename_prefix):
+        """Generates a bar plot with overlaid scatter points and dynamic label positioning."""
+        fig, ax = plt.subplots(figsize=(8, 6))
+
+        try:
+            if int(sns.__version__.split('.')[1]) >= 12:
+                err_kwarg = {'errorbar': 'sd'}
+            else:
+                err_kwarg = {'ci': 'sd'}
+        except:
+            err_kwarg = {'ci': 'sd'} # Fallback
+
+        # Plot Base Bar Chart & Swarm
+        sns.barplot(data=df, x='Group', y=y_col, order=group_order, palette=color_palette,
+                    capsize=0.1, errwidth=1.5, alpha=0.9, ax=ax, edgecolor='black', linewidth=1,
+                    **err_kwarg)
+        sns.swarmplot(data=df, x='Group', y=y_col, order=group_order, color='black', alpha=0.7, size=6, ax=ax)
+        ax.grid(False)
+
+    def plot_stress_strain(df_plot, title, filename_prefix, x_max=None):
+        """Generates line plots for Stress-Strain curves with shaded calculation windows."""
+        fig, ax = plt.subplots(figsize=(8, 6))
+        legend_handles = []
+
+        for group in group_order:
+            color = color_palette[group]
+            mean_col = f"{group}_Mean"
+            if mean_col in df_plot.columns:
+                ax.plot(df_plot.index, df_plot[mean_col], color=color, alpha=1.0, linewidth=2.5)
+            legend_handles.append(mlines.Line2D([], [], color=color, linewidth=2.5, label=group))
+
+        ax.grid(False)
+        sns.despine()
+
+        plt.title(title, fontweight='bold', pad=15)
+        plt.xlabel("Compressive Strain (%)", fontweight='bold', labelpad=10)
+        plt.ylabel("Compressive Stress (MPa)", fontweight='bold', labelpad=10)
+
+        if x_max: plt.xlim(0, x_max)
+
+        # Visually highlight the 1.5% - 2.5% calculation window on the zoomed plot
+        if x_max == 2.5:
+            ax.axvspan(1.5, 2.5, color='gray', alpha=0.15, label='Modulus Calc Window')
+            legend_handles.append(mpatches.Patch(color='gray', alpha=0.15, label='Modulus Calc Window (1.5-2.5%)'))
+
+        plt.legend(handles=legend_handles, frameon=False, loc='upper left')
+
+        plt.savefig(os.path.join(folder_path, f"{filename_prefix}.png"), dpi=600, bbox_inches='tight')
+        plt.savefig(os.path.join(folder_path, f"{filename_prefix}.svg"), format='svg', bbox_inches='tight')
+        plt.close()
+
+    # Generate the 4 primary graphs
+    df_audit = pd.DataFrame(specimen_audit)
+    plot_bar_with_swarm(df_audit, "Youngs Modulus (MPa)", "Effect of Reinforcement Layers on Young's Modulus", "Young's Modulus (MPa)", "Plot_Youngs_Modulus")
+    plot_bar_with_swarm(df_audit, "Specific Modulus", "Specific Modulus vs Reinforcement Layers", "Specific Modulus (MPa / (g/cm³))", "Plot_Specific_Modulus")
+    plot_stress_strain(df_broad_curves, "Global Compressive Behavior (0–20% Strain)", "Plot_Stress_Strain_Global", x_max=20)
+    plot_stress_strain(df_zoom_curves, "Elastic Region & Initial Yielding (0–2.5% Strain)", "Plot_Stress_Strain_Zoom", x_max=2.5)
+
+    print("[SUCCESS] Processing complete. Data and plots saved to destination folder.")
+
+
+# --- SCRIPT EXECUTION ---
+if __name__ == "__main__":
+    folder_path = '/content/drive/MyDrive/FYP CSVs'
+    process_compression_data(folder_path)
